@@ -57,6 +57,42 @@ def target_files() -> list:
     return [f for _, f in sorted(out, key=lambda t: t[0], reverse=True)]
 
 
+REVISIONS_FILE = "Revised Targets.xlsx"
+MONTHS = ["Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb", "Mar"]
+
+
+def revisions_path():
+    return C.DATA_DIR / REVISIONS_FILE
+
+
+def apply_revisions(t: pd.DataFrame):
+    """Targets revised by letter after the Target workbook was issued live in Data/Revised Targets.xlsx (one row per
+    stockist x Primary / secondary channel x FY, twelve month columns). A row there replaces all twelve months of that
+    line, so the Target export itself is never edited. Returns (targets, short note of what was applied)."""
+    f = revisions_path()
+    if not f.exists(): return t, ""
+    try:
+        r = pd.read_excel(f, sheet_name=0, engine="calamine")
+    except Exception:
+        return t, "could not be read - ignored"
+    r.columns = [str(c).strip() for c in r.columns]
+    done = []
+    for _, row in r.iterrows():
+        code, kind = _num(row.get("Stockist Code")), str(row.get("Kind", "")).strip().title()
+        yy = re.findall(r"\d{2,4}", str(row.get("FY", "")))            # '2026-27' / 'FY 26-27' / 2027 -> 2027
+        fy = 2000 + int(yy[-1][-2:]) if yy else None
+        if code is None or fy is None or kind not in ("Primary", "Secondary"): continue
+        ch = "" if kind == "Primary" else CH.get(str(row.get("Channel", "")).strip().lower())
+        if ch is None: continue
+        vals = [_num(row.get(m)) for m in MONTHS]
+        if any(v is None for v in vals): continue
+        keep = ~((t.stockist_code == int(code)) & (t.kind == kind) & (t.channel == ch) & (t.fy == int(fy)))
+        new = pd.DataFrame({"fy": int(fy), "fm": range(1, 13), "stockist_code": int(code), "kind": kind, "channel": ch, "target": vals})
+        t = pd.concat([t[keep], new], ignore_index=True)[COLS]
+        done.append(f"{int(code)} {kind}{' ' + ch if ch else ''}")
+    return t, f"{len(done)} line(s) revised" if done else "no valid rows"
+
+
 def find_target_file():
     fs = target_files()
     return fs[0] if fs else None
@@ -76,7 +112,8 @@ def load(name_to_code: dict):
             skipped.append(f"{f.name} could not be opened ({type(e).__name__}) - is it open in Excel or still syncing?"); continue
         if len(t):
             note = [f"Using {f.name}; newer target file(s) skipped: " + " | ".join(skipped)] if skipped else []
-            return t, note + w, f.name
+            t, rev = apply_revisions(t)
+            return t, note + w, f.name + (f" + {REVISIONS_FILE} ({rev})" if rev else "")
         skipped.append(f"{f.name}: " + "; ".join(w))
     return pd.DataFrame(columns=COLS), skipped or ["No targets recognised."], files[0].name
 

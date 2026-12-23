@@ -44,7 +44,7 @@ def signature() -> str:
                 parts.append(f"{k}|{f.name}|{st.st_size}|{int(st.st_mtime)}")
             except OSError:                  # file vanished between listing and stat - next check picks it up
                 parts.append(f"{k}|{f.name}|gone")
-    for tf in targets.target_files():
+    for tf in targets.target_files() + ([targets.revisions_path()] if targets.revisions_path().exists() else []):
         try:
             st = tf.stat(); parts.append(f"t|{tf.name}|{st.st_size}|{int(st.st_mtime)}")
         except OSError:
