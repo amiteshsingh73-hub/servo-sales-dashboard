@@ -71,7 +71,7 @@ def _cid(x) -> str:
 
 
 def period_label(last_date) -> str:
-    return f"Apr-{last_date:%b %Y}"
+    return f"FY26-27 to {last_date:%d-%b}"
 
 
 def counter_table(sec: pd.DataFrame, ids, last_date) -> pd.DataFrame:
@@ -96,6 +96,7 @@ def counter_table(sec: pd.DataFrame, ids, last_date) -> pd.DataFrame:
         "Counter": [n if n else info.at[i, "name"] for n, i in zip(pick("name"), ids)],
         "Location": pick("area"), "Area": pick("zone"),
         f"Sales {per} (L)": tot.reindex(ids).fillna(0).round(0).values,
+        "of which Hydrashakti (L)": (tot.reindex(ids).fillna(0) - nohy.reindex(ids).fillna(0)).round(0).values,
         "Gold sales FY24-25 (L)": gold.reindex(ids).fillna(0).round(0).values,
         f"Hyper sales {per} (L)": hy.reindex(ids).fillna(0).round(0).values,
         "Avg per month excl. Hydrashakti (L)": (nohy.reindex(ids).fillna(0) / months).round(0).values,
@@ -110,20 +111,57 @@ def counter_table(sec: pd.DataFrame, ids, last_date) -> pd.DataFrame:
     return out
 
 
-def potential(sec: pd.DataFrame, last_date, n=20, gold_only=True) -> pd.DataFrame:
-    """Counters not buying Hyper this year that can most easily reach the first slab: eligible channel, still billing,
-    ranked by monthly offtake (251 L in 4 months is the smallest share of their purchases)."""
-    cy = sec[sec.date >= "2026-04-01"]
+CHANCE_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+
+
+def potential(sec: pd.DataFrame, last_date, n=20, gold_only=True, per_ssr=False) -> pd.DataFrame:
+    """Counters not buying HYPER this year, best first: eligible channel, still billing, and
+    Chance = High   : bought in 4+ of this year's months, billed in the last 2 months, 251 L is at most 25% of 4 months' purchases
+             Medium : billed in the last 2 months and 251 L is at most 50% of 4 months' purchases
+             Low    : the rest.
+    Within a chance band, bigger monthly purchases (excl. Hydrashakti) first. per_ssr=True gives the top n of every SSR."""
+    cy = sec[(sec.date >= "2026-04-01") & (sec.date <= last_date)]
     elig = cy[~cy.channel.isin(["OEM", "Fleet"]) & (cy.kl > 0)]
     ids = set(elig.customer_id) - set(cy[is_hyper(cy) & (cy.kl > 0)].customer_id) - set(sec[(sec.date >= START) & is_hyper(sec) & (sec.kl > 0)].customer_id)
     if gold_only:
         g = sec[(sec.date >= GOLD_FY[0]) & (sec.date <= GOLD_FY[1]) & sec.pcode.isin(GOLD)].groupby("customer_id").kl.sum()
         ids &= set(g[g > 0].index)
     t = counter_table(sec, sorted(ids), last_date)
-    t = t[~t.Channel.isin(["OEM", "Fleet"]) & (t["Avg per month excl. Hydrashakti (L)"] > 0)] \
-        .sort_values(["Avg per month excl. Hydrashakti (L)", "Gold sales FY24-25 (L)"], ascending=False).head(n)
-    t.insert(7, "Hyper share of purchases for 251 L", [f"{251 / (a * 4) * 100:.0f}%" if a > 0 else "-" for a in t["Avg per month excl. Hydrashakti (L)"]])
-    return t.reset_index(drop=True)
+    avg = "Avg per month excl. Hydrashakti (L)"
+    t = t[~t.Channel.isin(["OEM", "Fleet"]) & (t[avg] > 0)].copy()
+    lube = G.no_hydra(cy)
+    lube = lube[lube.kl > 0]
+    months_billed = lube.groupby("customer_id").mi.nunique()
+    last_bill = lube.groupby("customer_id").date.max()
+    recent_from = (last_date.to_period("M") - 1).to_timestamp()            # start of the month before the latest month
+    months_total = max((last_date.year - 2026) * 12 + last_date.month - 4 + 1, 1)
+    t["Months billed (excl. Hydrashakti)"] = [f"{int(months_billed.get(i, 0))} of {months_total}" for i in t["Customer Id"]]
+    t["Last bill"] = [last_bill.get(i) for i in t["Customer Id"]]
+    exact = t["Customer Id"].map(G.no_hydra(cy).groupby("customer_id").kl.sum() * 1000 / months_total)
+    share = 251 / (exact * 4) * 100
+    recent = t["Last bill"].notna() & (pd.to_datetime(t["Last bill"]) >= recent_from)
+    regular = t["Customer Id"].map(months_billed).fillna(0) >= 4
+    t["Chance"] = np.where(recent & regular & (share <= 25), "High", np.where(recent & (share <= 50), "Medium", "Low"))
+    t["251 L as % of 4 months' normal buying"] = [f"{v:.0f}%" for v in share]
+    t["Note"] = np.where(share > 100, "Stretch: 251 L is more than 4 months of their normal buying" + np.where(t.Note.ne(""), "; " + t.Note, ""),
+                np.where(~recent, "Lapsed since " + pd.to_datetime(t["Last bill"]).dt.strftime("%b") + " - revive first" + np.where(t.Note.ne(""), "; " + t.Note, ""), t.Note))
+    t["_c"] = t.Chance.map(CHANCE_ORDER)
+    t["_r"] = recent.astype(int)
+    t["_m"] = t["Customer Id"].map(months_billed).fillna(0)
+    t["_s"] = (share <= 100).astype(int)
+    low = t.Chance.eq("Low")                       # the extra keys only order the Low band; High / Medium go purely by size
+    t.loc[~low, ["_r", "_m", "_s"]] = 0
+    # High / Medium: biggest buyers first. Low: realistic (<=100%) first, then billed recently, then most regular, then biggest
+    t = t.sort_values(["_c", "_s", "_r", "_m", avg], ascending=[True, False, False, False, False])
+    t = (t.groupby("SSR", group_keys=False).head(n) if per_ssr else t.head(n))
+    if per_ssr: t = t.sort_values(["SSR", "_c", "_s", "_r", "_m", avg], ascending=[True, True, False, False, False, False])
+    t["Last bill"] = pd.to_datetime(t["Last bill"]).dt.strftime("%d-%b-%y")
+    t.insert(0, "Rank", (t.groupby("SSR").cumcount() + 1) if per_ssr else range(1, len(t) + 1))
+    sales_col = next(c for c in t.columns if c.startswith("Sales "))
+    hyper_col = next(c for c in t.columns if c.startswith("Hyper sales "))
+    cols = ["SSR", "Rank", "Counter", "Location", "Area", sales_col, "of which Hydrashakti (L)", "Gold sales FY24-25 (L)", hyper_col, "Chance", avg,
+            "251 L as % of 4 months' normal buying", "Months billed (excl. Hydrashakti)", "Last bill", "SSF", "Channel", "Mobile", "Note", "Customer Id"]
+    return t[cols].reset_index(drop=True)
 
 
 def tracking(sec: pd.DataFrame, last_date) -> pd.DataFrame:
@@ -184,18 +222,22 @@ def render(sec_all: pd.DataFrame, sec_last):
         st.dataframe(tr.drop(columns="Customer Id"), hide_index=True, width="stretch", height=min(520, 40 + 35 * len(tr)))
 
     ui.section("Potential counters", "not buying HYPER this year, most likely to reach the first slab (251 L)")
-    c1, c2 = st.columns([1, 2])
+    c1, c2, c3 = st.columns([1, 1.2, 2])
     n = c1.number_input("How many", 5, 200, 20, step=5, key="hx_n")
-    gold_only = c2.toggle("Only counters that bought gold grades in FY24-25", True, key="hx_gold",
+    per_ssr = c2.toggle("That many from each SSR", True, key="hx_per",
+                        help="On: the top N of every SSR (e.g. 20 each = 60). Off: the top N overall.")
+    gold_only = c3.toggle("Only counters that bought gold grades in FY24-25", True, key="hx_gold",
                           help="Gold grades (product categorisation list) are the nearest match to the premium HYPER series.")
-    pot = potential(sec, sec_last, int(n), gold_only)
+    pot = potential(sec, sec_last, int(n), gold_only, per_ssr)
     if pot.empty:
         st.info("No counter matches.")
     else:
         st.dataframe(pot.drop(columns="Customer Id"), hide_index=True, width="stretch", height=min(760, 40 + 35 * len(pot)))
-        st.caption("Ranked by average monthly purchases this year excluding Hydrashakti (biggest first): 251 L of HYPER over the scheme is the smallest share "
-                   "of what they already buy. 'Hyper share of purchases for 251 L' = 251 L ÷ (4 × that monthly average). Location = locality of the counter's "
-                   "pincode; Area = sales zone (district when the pincode is not on record). ServoXpert workshops are eligible and can appear.")
+        st.caption("'251 L as % of 4 months' normal buying' = how much of what they normally buy in Dec-Mar must be HYPER to reach the first reward. "
+                   "Chance: High = bought in 4+ months this year, billed in the last 2 months, and 251 L is at most 25% of 4 months' purchases; "
+                   "Medium = billed in the last 2 months and 251 L is at most 50%; Low = the rest. Within each band, bigger monthly purchases "
+                   "(excluding Hydrashakti) first. Location = locality of the counter's pincode; Area = sales zone (district when no pincode is on record). "
+                   "ServoXpert workshops are eligible and can appear.")
     note = [f"SERVO HYPER EXCELLENCE, Dec'26-Mar'27, circular {CIRCULAR}", f"Secondary data till {sec_last:%d-%b-%Y}.",
             "Scheme tracking: HYPER series in packs below 26 L, 01-Dec-2026 onwards, all customers except OEM and Fleet, net of returns.",
             "Potential counters: billed this FY, no HYPER in FY26-27, not OEM / Fleet" + (", bought gold grades in FY24-25" if gold_only else "") + "; ranked by monthly purchases.",
