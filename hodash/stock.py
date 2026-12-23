@@ -92,6 +92,70 @@ def load() -> tuple[pd.DataFrame, list[str]]:
     return _load(tuple((f.name, f.stat().st_mtime) for f in fs))
 
 
+# ---------------------------------------------------------------- PDS products (Sales Review/PDS/<tier>/PDS_<grade>.pdf)
+PDS_DIR = C.DATA_DIR.parent / "PDS"
+TIER_ORDER = ["Premium", "Aspirational", "MASS"]          # a grade filed under two tiers takes the first
+PDS_ALIAS = {"SERVO HYPERSPORT F5": "Premium"}             # F5 billed without a grade in SAP; its grades are in Premium
+GRADE_RX = re.compile(r"\d+W-\d+", re.I)
+
+
+def _key(x) -> str:
+    x = re.sub(r"\s+-\s+[\d.]+\s*(HDPE|L|LT)?\b.*$", "", str(x).upper())   # "SERVO PRIDE XL PLUS 15W-40 - 1 HDPE"
+    return re.sub(r"[^A-Z0-9]", "", x)
+
+
+@st.cache_data(show_spinner=False)
+def _pds(sig: tuple) -> dict:
+    out = {}
+    for rel, _ in sig:
+        tier, stem = Path(rel).parent.name, Path(rel).stem
+        n = re.sub(r"\(\d\)", "", re.sub(r"^PDS[_ ]", "", stem, flags=re.I)).replace("_", " ").strip()
+        gs = GRADE_RX.findall(n)
+        names = [f"{n[:n.upper().index(gs[0].upper())].replace('(', '').strip()} {g}" for g in gs] if len(gs) > 1 else [n]
+        for nm in names:
+            k = _key(nm)
+            if k not in out or TIER_ORDER.index(tier) < TIER_ORDER.index(out[k][1]):
+                out[k] = (nm.upper(), tier)
+    for nm, tier in PDS_ALIAS.items():
+        out.setdefault(_key(nm), (nm, tier))
+    return out
+
+
+def pds_grades() -> dict:
+    """{name key: (grade name, tier)} from the PDS folder; tier = the sub-folder (Premium / Aspirational / MASS)."""
+    try:
+        fs = [f for f in PDS_DIR.rglob("*") if f.is_file() and f.suffix.lower() in (".pdf", ".docx", ".doc")
+              and f.parent.name in TIER_ORDER]
+    except OSError:
+        return {}
+    return _pds(tuple(sorted((str(f.relative_to(PDS_DIR)), f.stat().st_mtime) for f in fs)))
+
+
+def product_names(stk: pd.DataFrame, sec: pd.DataFrame) -> pd.Series:
+    """pcode -> product name: the sales master name, else the stock SKU name without its pack."""
+    m = sec.groupby("pcode")["product"].last()
+    m = m[~m.astype(str).str.strip().isin(["", "nan", "None", "-"])]
+    g = stk.assign(pc=stk.sku // 1000).groupby("pc").sku_name.last().str.replace(PACK_RX, "", regex=True)
+    return pd.concat([m, g[~g.index.isin(m.index)]]).astype(str).str.strip()
+
+
+def tiers(stk: pd.DataFrame, sec: pd.DataFrame) -> pd.Series:
+    """pcode -> PDS tier, for products whose name is a PDS grade."""
+    pds = pds_grades()
+    return product_names(stk, sec).map(lambda n: pds.get(_key(n), (None, None))[1]).dropna()
+
+
+def missing_grades(stk: pd.DataFrame, sec: pd.DataFrame, sec_last, cv: pd.DataFrame) -> pd.DataFrame:
+    """PDS grades an SSR neither holds nor sold in the sales window."""
+    pds = pds_grades()
+    have = cv.assign(k=cv.Product.map(_key)).groupby("SSR").k.agg(set)
+    rows = [{"SSR": nm, "Tier": tier, "PDS grade": g} for nm in NAMES.values()
+            for k, (g, tier) in pds.items() if k not in have.get(nm, set()) and k != _key("SERVO HYPERSPORT F5")]
+    t = pd.DataFrame(rows, columns=["SSR", "Tier", "PDS grade"])
+    t["_o"] = t.Tier.map({x: i for i, x in enumerate(TIER_ORDER)})
+    return t.sort_values(["SSR", "_o", "PDS grade"]).drop(columns="_o").reset_index(drop=True)
+
+
 def _band(days, stock, sale) -> str:
     if sale <= 0:
         return DEAD if stock > 0 else ""
@@ -110,7 +174,7 @@ def sales_window(sec_last) -> tuple[pd.Timestamp, pd.Timestamp]:
     return start, end
 
 
-def cover(stk: pd.DataFrame, sec: pd.DataFrame, sec_last, level: str = "Product") -> pd.DataFrame:
+def cover(stk: pd.DataFrame, sec: pd.DataFrame, sec_last, level: str = "Product", tier: pd.Series | None = None) -> pd.DataFrame:
     """One row per SSR x product (all packs) or SSR x SKU: saleable stock, average monthly secondary sales, days of cover."""
     start, end = sales_window(sec_last)
     s = sec[(sec.date >= start) & (sec.date <= end) & sec.stockist_code.isin(NAMES)].copy()
@@ -141,7 +205,8 @@ def cover(stk: pd.DataFrame, sec: pd.DataFrame, sec_last, level: str = "Product"
     t["SSR"] = t.stockist_code.map(NAMES)
     t["seg"] = t.name.str.contains("HYPER", case=False).map({True: "HYPER", False: ""})
     out = pd.DataFrame({
-        "SSR": t.SSR, ("Product" if level == "Product" else "SKU"): t.name, "Code": t.key,
+        "SSR": t.SSR, "Tier": (t.key if level == "Product" else t.key // 1000).map(tier if tier is not None else {}).fillna("-"),
+        ("Product" if level == "Product" else "SKU"): t.name, "Code": t.key,
         "Saleable stock (L)": t.stock_l.round(1), "Stock value (Rs lakh)": (t.value / 1e5).round(2),
         f"Avg monthly sale {start:%b}-{end:%b} (L)": t.sale_m.round(1),
         "Days of cover": t.days.round(0), "Status": t.Status,
@@ -178,7 +243,7 @@ def summary(stk: pd.DataFrame, sec: pd.DataFrame, sec_last, cv: pd.DataFrame) ->
     return out
 
 
-def excel(summ, prod, sku, note) -> bytes:
+def excel(summ, prod, sku, note, miss=None) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         pd.DataFrame({"": note}).to_excel(xw, sheet_name="Read me", index=False, header=False)
@@ -187,6 +252,8 @@ def excel(summ, prod, sku, note) -> bytes:
             x = t.copy()
             x["Last sale"] = pd.to_datetime(x["Last sale"]).dt.strftime("%d-%b-%Y")
             x.to_excel(xw, sheet_name=nm, index=False)
+        if miss is not None and not miss.empty:
+            miss.to_excel(xw, sheet_name="PDS grades missing", index=False)
     return buf.getvalue()
 
 
@@ -199,9 +266,20 @@ def render(sec_all: pd.DataFrame, sec_last):
                 "e.g. 'Stockist Closing stock 21Dec.xlsx'); it is picked up within a minute.")
         return
     dates = sorted(stk_all.as_on.unique(), reverse=True)
-    c1, c2, c3 = st.columns([1.1, 1.6, 1.4])
+    c1, c4, c2, c3 = st.columns([1.1, 1.3, 1.6, 1.4])
     as_on = c1.selectbox("Stock as on", dates, format_func=lambda d: f"{pd.Timestamp(d):%d-%b-%Y}", key="stk_date")
+    tier = tiers(stk_all, sec_all)
+    only_pds = c4.toggle("PDS only", True, key="stk_pds",
+                         help="Only grades that have a data sheet in the Sales Review/PDS folder (Premium, Aspirational, MASS). Off: every product in the stock file.")
+    tsel = c4.multiselect("Tier", TIER_ORDER, placeholder="All tiers", key="stk_tier") if only_pds else []
+    all_stk = stk_all
+    if only_pds:
+        keep = set(tier[tier.isin(tsel)].index) if tsel else set(tier.index)
+        stk_all = stk_all[(stk_all.sku // 1000).isin(keep)]
+        sec_all = sec_all[sec_all.pcode.isin(keep)]
     stk = stk_all[stk_all.as_on == as_on]
+    if stk.empty:
+        st.info("No PDS product in this stock file."); return
     start, end = sales_window(sec_last)
     gap = (pd.Timestamp(as_on) - pd.Timestamp(sec_last)).days
     st.caption(f"Stock from **{stk.file.iloc[0]}** as on {pd.Timestamp(as_on):%d-%b-%Y}. Sales rate = average monthly secondary sales "
@@ -210,8 +288,11 @@ def render(sec_all: pd.DataFrame, sec_last):
     if gap > 45:
         st.warning(f"Stock date is {gap} days after the last secondary bill: add the latest Secondary file for a current sales rate.")
 
-    prod = cover(stk, sec_all, sec_last, "Product")
-    sku = cover(stk, sec_all, sec_last, "SKU")
+    if only_pds:
+        st.caption(f"Showing **PDS products only** ({len(pds_grades())} grades in the PDS folder): {stk.litres[stk.saleable].sum() / 1000:,.1f} KL of the file's "
+                   f"{all_stk[(all_stk.as_on == as_on) & all_stk.saleable].litres.sum() / 1000:,.1f} KL saleable stock. Turn the toggle off for every product.")
+    prod = cover(stk, sec_all, sec_last, "Product", tier)
+    sku = cover(stk, sec_all, sec_last, "SKU", tier)
     summ = summary(stk, sec_all, sec_last, prod)
     tot = summ.iloc[-1]
     ui.cards([
@@ -256,6 +337,12 @@ def render(sec_all: pd.DataFrame, sec_last):
             f"Sales rate: average monthly secondary sales {start:%b}-{end:%b %Y}; data till {pd.Timestamp(sec_last):%d-%b-%Y}.",
             "Days of cover = saleable stock / (monthly sale / 30). Saleable = Good + Lubes On-Hand + Free buckets. ClearBlue left out.",
             "Status bands: Low < 15 days, Normal 15-45, High 45-90, Overstock > 90, No sale in 3 months, Out of stock."]
-    st.download_button("⬇ Download stock cover (Excel)", excel(summ.round(2), prod, sku, note),
+    miss = missing_grades(stk, sec_all, sec_last, prod) if only_pds and not tsel else pd.DataFrame()
+    if not miss.empty:
+        with st.expander(f"PDS grades not with the SSR at all (no stock, no sale {start:%b}-{end:%b}): {len(miss)} SSR x grade lines"):
+            st.dataframe(miss.pivot_table(index=["Tier", "PDS grade"], columns="SSR", aggfunc="size", fill_value=0)
+                         .replace({1: "missing", 0: ""}).reset_index(), hide_index=True, width="stretch")
+    if only_pds: note.append("PDS products only: grades with a data sheet in Sales Review/PDS" + (f" ({', '.join(tsel)})" if tsel else "") + ".")
+    st.download_button("⬇ Download stock cover (Excel)", excel(summ.round(2), prod, sku, note, miss),
                        f"Stockist stock {pd.Timestamp(as_on):%d%b%y}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", key="stk_dl")
